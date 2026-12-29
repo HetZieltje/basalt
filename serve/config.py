@@ -510,12 +510,20 @@ COUNT_LIMITS = {"i32": (1 << 31) - 1, "mib": ((1 << 63) - 1) // (1024 * 1024)}
 
 
 def check_engine_values(group: list[str], where: str) -> None:
-    """ValueError for an engine flag whose whole-number word the engine would refuse, worded as the engine words it;
+    """ValueError for an engine flag whose value word the engine would refuse, worded as the engine words it;
     `group` is one [flag, value, ...] from engine_groups. A value below an int flag's minimum is accepted: the engine
-    raises it to that minimum."""
-    entry = ENGINE_FLAGS.get(group[0][2:]) if group and group[0].startswith("--") else None
+    raises it to that minimum. A choice flag's word must be one of the table's `choices`, as "--flag value" or the
+    "--flag=value" form the table marks `eq`; the flag's own `error` words the refusal."""
+    entry = ENGINE_FLAGS.get(group[0][2:].split("=", 1)[0]) if group and group[0].startswith("--") else None
     facts = flag_table.facts(entry) if entry else {}
     kind = facts.get("type")
+    if kind == "choice":
+        name, eq, val = group[0][2:].partition("=")
+        text = val if eq and facts.get("eq") else (group[1] if len(group) == 2 else None)
+        if text is not None and facts.get("choices") and text not in facts["choices"]:
+            error = facts.get("error") or f"--{name}: expected one of {', '.join(facts.get('choices') or [])}"
+            raise ValueError(f"{where}: {error.replace('{value}', text)}")
+        return
     if kind not in ("int", "i64", "count") or len(group) != 2:
         return
     flag, text = group
