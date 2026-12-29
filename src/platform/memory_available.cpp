@@ -73,7 +73,7 @@ bool parse_mb(const std::wstring& s, unsigned long long& out) {
 // One "<path> <size MB>" entry's volume root ("C:\") and its free bytes, 0 when unreadable. Page-file paths are
 // drive-letter paths; a \\?\ or UNC form yields no root and no credit.
 uint64_t volume_free_bytes(const std::wstring& path) {
-    if (path.size() < 3 || path[1] != L':') return 0;
+    if (path.size() < 3 || path[1] != L':' || path[2] != L'\\') return 0;
     wchar_t root[4] = {path[0], L':', L'\\', L'\0'};
     ULARGE_INTEGER free_bytes{};
     return GetDiskFreeSpaceExW(root, &free_bytes, nullptr, nullptr) ? free_bytes.QuadPart : 0;
@@ -87,7 +87,8 @@ bool split_sizes(const std::wstring& s, std::wstring& path, std::vector<std::wst
     while (nums.size() < 2 && end > 0) {
         const size_t sp = s.find_last_of(L" \t", end - 1);
         if (sp == std::wstring::npos) break;
-        nums.insert(nums.begin(), s.substr(sp + 1, end - sp - 1));
+        const std::wstring token = s.substr(sp + 1, end - sp - 1);
+        if (!token.empty()) nums.insert(nums.begin(), token);   // stray separators leave no empty size
         end = sp;
     }
     if (nums.empty()) return false;
@@ -95,13 +96,23 @@ bool split_sizes(const std::wstring& s, std::wstring& path, std::vector<std::wst
     return true;
 }
 
+// ExistingPageFiles names files with an NT prefix ("\??\C:\..." or "\\?\C:\..."); drop it so the path
+// compares with the drive-letter form PagingFiles uses.
+std::wstring normalize_pagefile_path(const std::wstring& path) {
+    if (path.size() > 4 && (path.compare(0, 4, L"\\??\\") == 0 || path.compare(0, 4, L"\\\\?\\") == 0))
+        return path.substr(4);
+    return path;
+}
+
 // The page file's growth headroom in bytes: GlobalMemoryStatusEx's ullAvailPageFile counts the file as it is
 // now, but Windows grows a page file with room left on demand - when the disk has the room. The credit is the
 // configured maximum minus the current size (ExistingPageFiles, else the initial size as a floor), per file,
-// capped by the free bytes of the volume it lives on, shared between the files of one volume. 0 when the
-// registry is unreadable or every file is already at its maximum or its disk is full. A system-managed file
-// (no sizes in PagingFiles) gets no credit: the registry hides its maximum.
-uint64_t pagefile_growth_bytes() {
+// capped by the free bytes of the volume it lives on, shared between the files of one volume, and bounded in
+// aggregate by the sum of the maxima minus the current page-file total (ullTotalPageFile - ullTotalPhys),
+// which covers the case where a file has already grown past its initial size and ExistingPageFiles carries
+// no size at all. 0 when the registry is unreadable or every file is already at its maximum or its disk is
+// full. A system-managed file (no sizes in PagingFiles) gets no credit: the registry hides its maximum.
+uint64_t pagefile_growth_bytes(uint64_t current_pagefile_bytes) {
     wchar_t buf[8192];
     DWORD cb = sizeof buf;
     if (RegGetValueW(HKEY_LOCAL_MACHINE,
@@ -120,11 +131,13 @@ uint64_t pagefile_growth_bytes() {
             std::vector<std::wstring> nums;
             unsigned long long mb = 0;
             if (!split_sizes(s, path, nums) || nums.size() != 1 || !parse_mb(nums[0], mb)) continue;
-            current.emplace_back(path, mb_to_bytes(mb));
+            current.emplace_back(normalize_pagefile_path(path), mb_to_bytes(mb));
         }
     }
     // what each volume can still hold, so two page files on one volume share its free bytes
     std::vector<std::pair<std::wstring, uint64_t>> vol_free;
+    std::vector<std::wstring> seen;   // duplicate entries credit one file once
+    uint64_t sum_max_bytes = 0;
     uint64_t growth = 0;
     for (const wchar_t* s = buf; *s; s += wcslen(s) + 1) {
         // each entry: "<path> <initial MB> [<maximum MB>]"; a missing or zero maximum means no growth, and a
@@ -132,11 +145,18 @@ uint64_t pagefile_growth_bytes() {
         std::wstring path;
         std::vector<std::wstring> nums;
         if (!split_sizes(s, path, nums)) continue;
-        if (path.size() < 3 || path[1] != L':') continue;   // not a drive-letter path: no volume, no credit
+        path = normalize_pagefile_path(path);
+        if (path.size() < 3 || path[1] != L':' || path[2] != L'\\') continue;   // not a drive-letter path
         unsigned long long init_mb = 0, max_mb = 0;
         if (!parse_mb(nums[0], init_mb)) continue;
         if (nums.size() > 1 && !parse_mb(nums[1], max_mb)) continue;
         if (nums.size() < 2 || max_mb == 0) continue;
+        bool duplicate = false;
+        for (const auto& p : seen)
+            if (_wcsicmp(p.c_str(), path.c_str()) == 0) { duplicate = true; break; }
+        if (duplicate) continue;
+        seen.push_back(path);
+        sum_max_bytes = saturating_add(sum_max_bytes, mb_to_bytes(max_mb));
         uint64_t cur_bytes = mb_to_bytes(init_mb);
         for (const auto& c : current)
             if (_wcsicmp(c.first.c_str(), path.c_str()) == 0) cur_bytes = std::max(cur_bytes, c.second);
@@ -155,6 +175,15 @@ uint64_t pagefile_growth_bytes() {
         *disk -= take;
         growth = saturating_add(growth, take);
     }
+    // The per-file floors use the initial size, which understates a file that has already grown; the
+    // system-wide current total bounds the credit by what the maxima can still add. A missing total
+    // (current_pagefile_bytes == 0) leaves the per-file credit as it stands.
+    if (current_pagefile_bytes > 0 && sum_max_bytes > current_pagefile_bytes) {
+        const uint64_t bound = sum_max_bytes - current_pagefile_bytes;
+        if (growth > bound) growth = bound;
+    } else if (current_pagefile_bytes > 0) {
+        growth = 0;   // the files already hold at least the sum of their maxima
+    }
     return growth;
 }
 
@@ -166,7 +195,13 @@ HostMemory os_memory() {
     // ullAvailPageFile counts the page file as it is now; add what it can still grow to, so the commit
     // bound does not strangle allocations the OS would satisfy by growing the file (the RAM bound then
     // applies through capped_commit_available as before).
-    const uint64_t avail_commit = saturating_add((uint64_t) ms.ullAvailPageFile, pagefile_growth_bytes());
+    // ullTotalPageFile is the RAM plus the page files as they are now; the difference is the current
+    // page-file total, which bounds how much more the configured maxima can still add.
+    const uint64_t current_pagefile = ms.ullTotalPageFile > ms.ullTotalPhys
+                                          ? (uint64_t) (ms.ullTotalPageFile - ms.ullTotalPhys)
+                                          : 0;
+    const uint64_t avail_commit = saturating_add((uint64_t) ms.ullAvailPageFile,
+                                                 pagefile_growth_bytes(current_pagefile));
     return commit_limited_memory((uint64_t) ms.ullAvailPhys, avail_commit);
 }
 uint64_t os_available_memory() { return os_memory().available; }
