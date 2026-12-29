@@ -146,15 +146,15 @@ void SingleCardPlacement::try_map_embedding(const TensorRef& table, std::optiona
     map_embd_host = true;
 }
 
-bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale) {
+bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t total_vram, bool has_scale) {
     // Only NVFP4 keeps a separate device scale when the table moves to host.
     const uint64_t scale = has_scale ? core::cuda_malloc_bytes(sizeof(float)) : 0;
-    if (free_vram < one_conv || free_vram - one_conv < scale) return false;
-    return core::cuda_malloc_bytes(table_bytes) > free_vram - one_conv - scale;
+    if (total_vram < one_conv || total_vram - one_conv < scale) return false;
+    return core::cuda_malloc_bytes(table_bytes) > total_vram - one_conv - scale;
 }
 
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
-                                                 uint64_t reserve, uint64_t conv, uint64_t free_vram,
+                                                 uint64_t reserve, uint64_t conv, uint64_t total_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable) {
     SingleCardPlacement out;
     out.gpu_weights = packed_weights;
@@ -162,7 +162,7 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     out.reserve = reserve;
     out.conv = conv;
     const uint64_t need = out.workspace + out.reserve + out.conv;
-    const bool tight = vram_known && (out.gpu_weights > free_vram || need > free_vram - out.gpu_weights);
+    const bool tight = vram_known && (out.gpu_weights > total_vram || need > total_vram - out.gpu_weights);
     if (tight) {
         const TensorRef* te = pack.find("token_embd.weight");
         if (te && te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) out.try_map_embedding(*te, host_pinnable);
@@ -204,7 +204,7 @@ bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
 }
 
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
-                                               uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
+                                               uint64_t total_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
                                                uint64_t adapter_bytes) {
     const Geometry& g = pack.geo;
     const bool drafter = req.draft && g.draft.layers > 0;
@@ -222,11 +222,11 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         if (n_sess == 1 && prompt_aliases_two(g, want, kv)) {
             alloc_slots = 0;
         } else {
-            const uint64_t free_b0 = vram_known && free_vram > packed_w ? free_vram - packed_w : 0;
+            const uint64_t room_b0 = vram_known && total_vram > packed_w ? total_vram - packed_w : 0;
             const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
                                                             core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
             const uint64_t need2 = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, 2) + res_b + conv_b;
-            alloc_slots = staging_fits(need2, free_b0, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1);
+            alloc_slots = staging_fits(need2, room_b0, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1);
         }
     }
     std::optional<uint64_t> embd_pinnable = host_pinnable;
@@ -240,7 +240,7 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots),
         res_b,
         conv_b,
-        free_vram,
+        total_vram,
         vram_known,
         embd_pinnable);
 }
@@ -249,14 +249,14 @@ static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounte
 
 // `--kv-resident auto` on one card is placed as `--kv-resident 0` is, every cell in VRAM: token_embd leaves the card before
 // any global layer does. What the check after it counts past that placement (the window graphs, the pool's page rounding,
-// an image encoder's modules past their estimate) comes off the free bytes, or a card short of it alone would keep the
-// embedding and spill layers.
-SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
+// an image encoder's modules past their estimate) comes off the card's total, or a card short of it alone would keep
+// the embedding and spill layers.
+SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t total_vram,
                                         bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes) {
     const uint64_t past = kSessionGraphs + auto_attach_margin(req.sessions) + kAutoTableSlack;
     model::LoadRequest device = req;
     device.kv_host_vmm = device.kv_host_vmm_auto = false;
-    return plan_single_card_placement(pack, device, want, kv, free_vram > past ? free_vram - past : 0, vram_known, host_pinnable,
+    return plan_single_card_placement(pack, device, want, kv, total_vram > past ? total_vram - past : 0, vram_known, host_pinnable,
                                       adapter_bytes);
 }
 

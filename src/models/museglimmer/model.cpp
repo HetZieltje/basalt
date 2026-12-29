@@ -135,8 +135,12 @@ void MuseGlimmerModel::release_dev_from(size_t mark) {
         const auto& [d, p] = dev_[i - 1];
         const core::OnDevice on(d);
         cudaFree(p);
+        device_bytes_ -= dev_sizes_[i - 1];
     }
-    if (mark < dev_.size()) dev_.resize(mark);
+    if (mark < dev_.size()) {
+        dev_.resize(mark);
+        dev_sizes_.resize(mark);
+    }
     load_dev_ = device_;
 }
 
@@ -144,7 +148,9 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     const core::OnDevice on(load_dev_);
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+    device_bytes_ += bytes;
     dev_.push_back({load_dev_, p});
+    dev_sizes_.push_back(bytes);
     return p;
 }
 
@@ -410,8 +416,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
         host_pinnable = platform::known_pinnable_memory();
         placement =
-            kv_auto ? plan_auto_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense)
-                    : plan_single_card_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense);
+            kv_auto ? plan_auto_placement(pack_, req, want, kv_, (uint64_t) total_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense)
+                    : plan_single_card_placement(pack_, req, want, kv_, (uint64_t) total_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense);
         // With device KV, `auto` included, leave a resident input table until the other allocations reveal the actual remaining VRAM.
         defer_embd = (kv_auto || !req.kv_host_vmm) && mem_err == cudaSuccess && !placement.map_embd_host;
     }
@@ -473,6 +479,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     const uint64_t asked = (uint64_t) reserve.mib * kMiB;
     uint64_t vision_extra = 0, vision_modules = 0;
+    vision_device_bytes_ = 0;   // a plan without vision leaves no encoder residue on the card
     if (req.vision) {
         vision::Geometry vg;
         const core::Json* kv = pack_.file.meta().get("gguf_kv");
@@ -487,7 +494,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         basalt::core::gpu_mem_info(&before, &total);
         if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total);
-        vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
+        vision_device_bytes_ = before > after ? before - after : 0;
+        vision_modules = std::min<uint64_t>(vision_device_bytes_, asked / 2);
         const int64_t stage_cells = kv_host_vmm_ ? want : 0;
         vision_extra = vision_room(pack_, true, has_drafter(), stage_cells, cut_.split());
         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in %s RAM (its kernels' %.0f MiB inside the "
@@ -610,7 +618,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
     }
     if (!place_layers(card_reads)) return fail(err);
-    size_t free_b = 0, total_b = 0;
+    size_t free_b = 0, total_b = 0;   // free_b is the driver's free figure, kept only as gpu_mem_info's out-param
     const auto measure = [&]() -> model::Result {
         const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b, &total_b);
         if (mem_err == cudaSuccess) return {};
@@ -619,10 +627,19 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     };
     if (auto r = measure(); !r.ok()) return r;
     program::log_vram_reserve("basalt museglimmer", reserve);
+    // Whole-card residency admission: the card's room for this model's non-resident footprint is the whole
+    // card less what is already on it. The driver's free figure is not the bound: WDDM pages what it must as
+    // the KV pool backs pages.
+    const auto card_room = [&] {
+        const uint64_t resident = device_bytes_ + vision_device_bytes_;
+        return total_b > resident ? total_b - resident : 0;
+    };
     const uint64_t spare = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
+    // The window graphs and the pool's page rounding are not added here: shared_bytes' uncounted slack covers
+    // them, and attach() re-checks them per slot against pool_room().
     const auto one_conv_with = [&](int alloc_slots) {
         return shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), kv_host_vmm_,
                             alloc_slots) +
@@ -638,7 +655,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (defer_embd) {   // the table leaves the card before any global layer does
             const TensorRef* t = pack_.find("token_embd.weight");
             const uint64_t table = t ? core::cuda_malloc_bytes(t->bytes) + kAutoTableSlack : 0;
-            if (t && !device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, free_b > table ? free_b - table : 0)) {
+            const uint64_t room = card_room();
+            if (t && !device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, room > table ? room - table : 0)) {
                 if (const auto pins = platform::known_pinnable_memory()) host_pinnable = pins;
                 placement.try_map_embedding(*t, host_pinnable);
             }
@@ -646,7 +664,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (auto r = measure(); !r.ok()) return r;
             defer_embd = false;
         }
-        if (!device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, free_b)) {
+        if (!device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, card_room())) {
             // host staging widens the prompt path's planes, which then lend the image encoder more of its region
             kv_host_vmm_ = true;
             vision_extra = vision_room(pack_, req.vision, has_drafter(), want);
@@ -663,21 +681,21 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (prompt_aliases_two(g, want, kv_)) {
                 kv_alias_prompt_ = true;
                 kv_stage_slots_ = 2;
-            } else if (staging_fits(one_conv_with(2), free_b, floor_shape_.plan, kv_floor_)) {
+            } else if (staging_fits(one_conv_with(2), card_room(), floor_shape_.plan, kv_floor_)) {
                 kv_stage_slots_ = alloc_slots = 2;
             } else {
                 kv_alias_prompt_ = true;
                 kv_stage_slots_ = 1;
             }
         } else {
-            alloc_slots = staging_fits(one_conv_with(2), free_b, floor_shape_.plan, kv_floor_) ? 2 : 1;
+            alloc_slots = staging_fits(one_conv_with(2), card_room(), floor_shape_.plan, kv_floor_) ? 2 : 1;
             kv_stage_slots_ = alloc_slots;
         }
     }
     const uint64_t one_conv = one_conv_with(alloc_slots);
     if (defer_embd) {
         const TensorRef* t = pack_.find("token_embd.weight");
-        if (t && embedding_spill_fits(t->bytes, one_conv, free_b, t->type == kTypeNvfp4Planes)) {
+        if (t && embedding_spill_fits(t->bytes, one_conv, card_room(), t->type == kTypeNvfp4Planes)) {
             // A failed refresh cannot lift a known pin limit. If both readings failed, let the driver decide.
             if (const auto pins = platform::known_pinnable_memory()) host_pinnable = pins;
             placement.try_map_embedding(*t, host_pinnable);
@@ -686,12 +704,26 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (auto r = measure(); !r.ok()) return r;
     }
     reads.append(card_reads);
-    if (one_conv > free_b)
-        return {model::Status::Error, core::refuse_settings(models::context_room_refusal(want, one_conv, spare + vision_extra, free_b))};
+    // One card: admission is the residency check -- everything already on the card plus one conversation
+    // filled to --max-context at this --kv, against the card's whole memory (the reserve and vision's
+    // room are inside one_conv).
+    const uint64_t resident = device_bytes_ + vision_device_bytes_;
+    const uint64_t residency = resident + one_conv;
+    if (residency > total_b) {
+        // Report the same reserve on both sides: what is needed and what is allowed are the card's total
+        // less --vram-reserve-mib. one_conv already holds asked - vision_modules of that reserve, so the
+        // needed figure adds vision_modules back. When the reserve alone covers the residency, nothing is needed.
+        const uint64_t need = residency > asked ? residency - asked + vision_modules : 0;
+        const uint64_t allowed = total_b > asked ? total_b - asked : 0;
+        return {model::Status::Error,
+                core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB, " +
+                                      std::to_string(allowed >> 20) + " MiB allowed on the card after the " + std::to_string(reserve.mib) +
+                                      " MiB reserve; lower --max-context")};
+    }
     ctx_ = want;
     floor_extras_ = {0};
     std::string mix_err;
-    assign_host_vmm_layers(pack_, want, kv_, has_drafter(), verify_rows(), gran, (int) n_sess, free_b, one_conv,
+    assign_host_vmm_layers(pack_, want, kv_, has_drafter(), verify_rows(), gran, (int) n_sess, card_room(), one_conv,
                            least_spare(asked, req.vision, vision_extra), req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto,
                            host_vmm_layer_, floor_shape_, floor_shapes_, floor_extras_[0], mix_err);
     if (!mix_err.empty()) return {model::Status::Error, mix_err};
@@ -821,7 +853,18 @@ uint64_t MuseGlimmerModel::pool_room(int card) const {
         return 0;
     }
     const uint64_t spare = pool_spares_[(size_t) card];
-    return free_b > spare ? free_b - spare : 0;
+    if (cut_.split()) return free_b > spare ? free_b - spare : 0;
+    // One card: the pool may take what the whole card has less this model's resident bytes, the
+    // sessions' shared buffers (which already count each session's own picks and logprob rows) and
+    // the card's spare. Other processes' VRAM is not subtracted: WDDM pages it out as the pool backs
+    // pages. The session term is the requested count and the resident bytes do not move while
+    // sessions attach, so this check is all-or-nothing past the first session by design.
+    const uint64_t n_sess = (uint64_t) std::max(sessions(), 1);
+    const uint64_t shared = shared_bytes(pack_.geo, ctx_, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8,
+                                         verify_rows(), kv_host_vmm_, kv_alias_prompt_ ? 0 : kv_stage_slots_);
+    const uint64_t used = device_bytes_ + vision_device_bytes_ + shared;
+    const uint64_t room = total_b > used + spare ? total_b - used - spare : 0;
+    return room;
 }
 
 // The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table and its context check against
@@ -885,16 +928,20 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         ask.host_pinnable.has_value()
             ? ask.host_pinnable
             : (ask.host_available > 0 ? std::optional<uint64_t>{ask.host_available} : std::nullopt);
-    const SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense)
-                                           : plan_single_card_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense);
+    // Tightness is against the whole card, as plan()'s residency check: WDDM pages what must page.
+    const SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, c.total, true, host_pinnable, adapters.dense)
+                                           : plan_single_card_placement(pack, req, want, kv, c.total, true, host_pinnable, adapters.dense);
     c.weights = pl.gpu_weights;
     c.reserve = pl.reserve;
     c.kv_full = pl.conv;
     p.host.pinned = pl.host_embedding;
-    const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    // The load's check (plan() above) counts the whole card less what the weights leave, not the driver's free
+    // figure. The dry run does not model the image encoder's card residue or the non-weight buffers plan()'s
+    // residency check counts, so it can report "fits" where the real load refuses.
+    const uint64_t room_b = c.total > c.weights ? c.total - c.weights : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
         kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran), req.kv_floor, pl.workspace,
-                                      pl.reserve, pl.conv, free_b);
+                                      pl.reserve, pl.conv, room_b);
         if (kv_host_vmm) {
             c.reserve = pl.reserve - vision_room(pack, req.vision, drafter) + vision_room(pack, req.vision, drafter, want);
             c.kv_full = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, true);
@@ -907,7 +954,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran, 0, -1, true, kv_host_vmm);
     const int alloc_slots = !kv_host_vmm ? 0
                           : (n_sess == 1 && prompt_aliases_two(g, want, kv)) ? 0
-                          : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
+                          : (staging_fits(need_with(2), room_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
     c.workspace = shared;
     const uint64_t need = shared + c.reserve + c.kv_full;
@@ -915,18 +962,18 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     int spilled = kv_host_vmm ? globals : 0;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
-    } else if (c.weights > c.free) {
+    } else if (c.weights > c.total) {
         p.why = "museglimmer: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
-                std::to_string(c.free >> 20) + " MiB are free";
-    } else if (need > free_b) {
-        p.why = models::context_room_refusal(want, need, c.reserve, free_b);
+                std::to_string(c.total >> 20) + " MiB on the card";
+    } else if (need > room_b) {
+        p.why = models::context_room_refusal(want, need, c.reserve, room_b);
     } else {
         std::vector<uint8_t> host_layer;
         std::vector<core::KvFloorShape> shapes;
         uint64_t extra = 0;
         const uint64_t base = shape.plan.conv(want);
         const uint64_t room = kv_host_vmm ? vision_room(pack, req.vision, drafter, want) : 0;   // in c.reserve
-        spilled -= assign_host_vmm_layers(pack, want, kv, drafter, rows, gran, (int) n_sess, free_b, need,
+        spilled -= assign_host_vmm_layers(pack, want, kv, drafter, rows, gran, (int) n_sess, room_b, need,
                                           least_spare(c.reserve - room, req.vision, room), req.kv_floor, kv_host_vmm, kv_auto,
                                           host_layer, shape, shapes, extra, p.why);
         c.kv = req.kv_floor != 0 ? shape.plan.bytes(req.kv_floor) : 0;
@@ -935,7 +982,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.kv_per_token = (uint64_t) (globals - spilled) * 2 * cell_bytes(g, kv, false);
     if (p.why.empty()) {
         const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess, drafter, rows, kv_host_vmm, alloc_slots) + c.reserve;
-        const uint64_t budget = free_b > placed ? free_b - placed : 0;
+        const uint64_t budget = room_b > placed ? room_b - placed : 0;
         const core::KvFloorPlan one{1, want, [&](int64_t q) { return shape.plan.conv(q) + kSessionGraphs; }};
         p.why = core::kv_pool_context_refusal("", one, budget);
         if (p.why.empty() && req.kv_floor != 0) {
