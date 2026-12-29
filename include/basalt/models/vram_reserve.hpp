@@ -3,7 +3,7 @@
 // The reserve is the VRAM the main card leaves free. A model that leaves its late allocations (graphs, scratch, a
 // window's buffers) out of its own memory plan covers them here; each entry says what its value is for. A value given
 // on the command line replaces the default on every model (program/flag_rules.hpp, resolve_vram_reserve), and a floor
-// a model needs (the platform's, GLM's pass footprint) raises either one. The `docs` text is the entry's wording in the
+// raises either one: the model's own (GLM's pass footprint) or the 256 MiB minimum every driver resolves to. The `docs` text is the entry's wording in the
 // `vram-reserve-mib` row of docs/configuration/index.md; tests/models/vram_reserve_test.cpp keeps the two equal.
 #pragma once
 

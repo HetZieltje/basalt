@@ -87,8 +87,9 @@ page file adds commit capacity, not physical RAM; freeing VRAM reduces the spill
   and WSL2): 320 MiB on native Linux and 448 MiB on Windows and WSL2 with one slot; with two or more, 48 MiB more for each slot, 704 and 832 MiB from 8 slots. Each slot
   that takes a conversation beside another one counts its own window graphs (160 MiB) while it holds it, and drops them
   when its conversation leaves the card, so the start's placement does not depend on how many slots it made.
-  `--vram-reserve-mib N` sets both (a smaller value is raised to that floor); with the flag they also leave 256 MiB for what loads after
-  them (kernels at their first launch, the windows' graphs), a promotion policy of the flag alone. The flag is a
+  `--vram-reserve-mib N` sets both (a smaller value is raised to that floor, and never below the 256 MiB every driver
+  resolves to); with the flag they also leave what loads after them (kernels at their first launch, the windows' graphs),
+  a promotion policy of the flag alone. The flag is a
   load-time promise, not just a runtime floor: the load sizes the sessions and the spill so the card holds the asked
   reserve after loading — the fit check refuses a `--max-context` that cannot leave it room, and a load that still
   leaves less than the asked reserve is refused with an error naming the knobs (lower `--max-context` or `--spec`, or
