@@ -6,7 +6,7 @@
 
 namespace basalt::models::qwen35 {
 
-/// --vram-reserve-mib on this model: given as it is, none when unset (program/flag_rules.hpp).
+/// --vram-reserve-mib on this model: given as it is, the 256 MiB minimum when unset (program/flag_rules.hpp).
 program::VramReserve vram_reserve(const model::LoadRequest& req);
 
 /// The pack's DFlash 2 block drafter's shape (qwen35.dflash.* metadata).
