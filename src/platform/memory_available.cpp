@@ -3,6 +3,7 @@
 // RAM guard.
 #include "memory_internal.hpp"
 
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -64,7 +65,9 @@ bool parse_mb(const std::wstring& s, unsigned long long& out) {
     for (const wchar_t c : s)
         if (c < L'0' || c > L'9') return false;   // a sign or a stray character is not a size
     wchar_t* end = nullptr;
+    errno = 0;
     const unsigned long long v = wcstoull(s.c_str(), &end, 10);
+    if (errno == ERANGE) return false;   // a size past 2^64 is not a size the registry writes
     if (end != s.c_str() + s.size()) return false;
     out = v;
     return true;
@@ -104,13 +107,52 @@ std::wstring normalize_pagefile_path(const std::wstring& path) {
     return path;
 }
 
+// Trailing separators leave blanks on the path split_sizes returns; matching and dedup need the clean form.
+void trim_path(std::wstring& path) {
+    while (!path.empty() && (path.back() == L' ' || path.back() == L'\t')) path.pop_back();
+}
+
+// PagingFiles is the *pending* configuration: a page-file change applies at the next boot, so a maximum
+// raised since then is not yet a ceiling Windows will honor, and crediting it would overstate the commit
+// headroom. No API exposes the active maximum; the Memory Management key's last-write time is the only
+// signal, and the boot's own writes land within the first minutes, so a write later than the grace means
+// the configuration may be pending and no growth is credited (the raw ullAvailPageFile still counts).
+// Unknown (the key or its write time unreadable) is treated the same: no credit rather than a guess.
+bool pagefile_config_pending() {
+    constexpr unsigned long long kBootWriteGraceSeconds = 300;
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", 0,
+                      KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return true;
+    FILETIME ft{};
+    const LSTATUS rc = RegQueryInfoKey(k, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, &ft);
+    RegCloseKey(k);
+    if (rc != ERROR_SUCCESS) return true;
+    ULARGE_INTEGER w{};
+    w.LowPart = ft.dwLowDateTime;
+    w.HighPart = ft.dwHighDateTime;
+    const unsigned long long write_unix = (w.QuadPart - 116444736000000000ull) / 10000000ull;
+    FILETIME now_ft{};
+    GetSystemTimeAsFileTime(&now_ft);
+    ULARGE_INTEGER now{};
+    now.LowPart = now_ft.dwLowDateTime;
+    now.HighPart = now_ft.dwHighDateTime;
+    const unsigned long long now_unix = (now.QuadPart - 116444736000000000ull) / 10000000ull;
+    const unsigned long long boot_unix = now_unix - GetTickCount64() / 1000ull;
+    return write_unix > boot_unix + kBootWriteGraceSeconds;
+}
+
 // The page file's growth headroom in bytes: GlobalMemoryStatusEx's ullAvailPageFile counts the file as it is
 // now, but Windows grows a page file with room left on demand - when the disk has the room. The credit is the
 // configured maximum minus the current size (ExistingPageFiles, else the initial size as a floor), per file,
 // capped by the free bytes of the volume it lives on, shared between the files of one volume, and bounded in
 // aggregate by the sum of the maxima minus the current page-file total (ullTotalPageFile - ullTotalPhys),
 // which covers the case where a file has already grown past its initial size and ExistingPageFiles carries
-// no size at all. 0 when the registry is unreadable or every file is already at its maximum or its disk is
+// no size at all, and the whole credit is withheld while the Memory Management key was written after
+// boot (a page-file change that has not been restarted through may name maxima Windows does not honor
+// yet). 0 when the registry is unreadable or every file is already at its maximum or its disk is
 // full. A system-managed file (no sizes in PagingFiles) gets no credit: the registry hides its maximum.
 uint64_t pagefile_growth_bytes(uint64_t current_pagefile_bytes) {
     wchar_t buf[8192];
@@ -119,6 +161,7 @@ uint64_t pagefile_growth_bytes(uint64_t current_pagefile_bytes) {
                      L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", L"PagingFiles",
                      RRF_RT_REG_MULTI_SZ, nullptr, buf, &cb) != ERROR_SUCCESS)
         return 0;
+    if (pagefile_config_pending()) return 0;   // the maxima may not be active yet
     // the files' current sizes, "<path> <MB>" each; a file missing here keeps its initial size as the floor
     std::vector<std::pair<std::wstring, uint64_t>> current;
     wchar_t ebuf[8192];
@@ -131,7 +174,9 @@ uint64_t pagefile_growth_bytes(uint64_t current_pagefile_bytes) {
             std::vector<std::wstring> nums;
             unsigned long long mb = 0;
             if (!split_sizes(s, path, nums) || nums.size() != 1 || !parse_mb(nums[0], mb)) continue;
-            current.emplace_back(normalize_pagefile_path(path), mb_to_bytes(mb));
+            path = normalize_pagefile_path(path);
+            trim_path(path);
+            current.emplace_back(path, mb_to_bytes(mb));
         }
     }
     // what each volume can still hold, so two page files on one volume share its free bytes
@@ -146,6 +191,15 @@ uint64_t pagefile_growth_bytes(uint64_t current_pagefile_bytes) {
         std::vector<std::wstring> nums;
         if (!split_sizes(s, path, nums)) continue;
         path = normalize_pagefile_path(path);
+        trim_path(path);
+        // a bare number left at the path's end means the entry carried three or more sizes: the last two
+        // were taken as init/max and the first is really part of the path's numbers - not a registry shape,
+        // so no credit rather than a misread maximum
+        {
+            const size_t sp = path.find_last_of(L" \t");
+            unsigned long long tail = 0;
+            if (sp != std::wstring::npos && parse_mb(path.substr(sp + 1), tail)) continue;
+        }
         if (path.size() < 3 || path[1] != L':' || path[2] != L'\\') continue;   // not a drive-letter path
         unsigned long long init_mb = 0, max_mb = 0;
         if (!parse_mb(nums[0], init_mb)) continue;
