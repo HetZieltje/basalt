@@ -87,6 +87,27 @@ class ConfigCheck(unittest.TestCase):
         self.assertEqual(self.check({"version": 2, "engine": {"ram-reserve-mib": 0, "conversation-cache-slots": 4},
                                      "models": [{"model": "m"}]}), [])
 
+    def test_an_engine_choice_outside_the_tables_choices_is_named_with_its_flag(self):
+        errors = self.check({"version": 2, "engine": {"vision-cache": "bogus"}, "models": [{"model": "m"}]})
+        self.assertEqual([(e["path"], e["message"]) for e in errors],
+                         [("engine", "--vision-cache: auto, ram, disk or dynamic, got 'bogus'")])
+        # a legal value passes the file check; whether the model's encoder has it is the start's own check
+        self.assertEqual(self.check({"version": 2, "engine": {"vision-cache": "auto"},
+                                     "models": [{"model": "m"}]}), [])
+        errors = self.check({"version": 2, "models": [{"model": "m", "vision-cache": "bogus"}]})
+        self.assertEqual([(e["path"], e["message"]) for e in errors],
+                         [("models[0]", "--vision-cache: auto, ram, disk or dynamic, got 'bogus'")])
+        # the --flag=value form the table marks eq is checked the same way, and a legal one passes
+        with self.assertRaises(ValueError) as caught:
+            config.check_engine_values(["--vision-cache=bogus"], "engine")
+        self.assertEqual(str(caught.exception), "engine: --vision-cache: auto, ram, disk or dynamic, got 'bogus'")
+        config.check_engine_values(["--vision-cache=dynamic"], "engine")
+        # a choice flag the table does not mark eq leaves its eq-form word to the engine
+        config.check_engine_values(["--grammar=bogus"], "engine")
+        with self.assertRaises(ValueError) as caught:
+            config.check_engine_values(["--grammar", "bogus"], "engine")
+        self.assertEqual(str(caught.exception), "engine: --grammar: on or off")
+
     def pack(self, arch):
         path = self.here / f"{arch}.basalt"
         writer = ModelWriter(str(path))
