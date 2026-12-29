@@ -170,18 +170,18 @@ struct SingleCardPlacement {
 /// Pure single-card embedding placement decision from precomputed byte budgets (no CUDA calls; CPU-testable).
 /// `host_pinnable`: known page-locked host RAM budget in bytes, or nullopt when unknown.
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
-                                                 uint64_t reserve, uint64_t conv, uint64_t free_vram,
+                                                 uint64_t reserve, uint64_t conv, uint64_t total_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable);
 
 /// The other weights are in place. Would moving just token_embd to host recover a conversation that no longer fits?
-bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale);
+bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t total_vram, bool has_scale);
 
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
-                                               uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
+                                               uint64_t total_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
                                                uint64_t adapter_bytes = 0);
 
 /// plan_single_card_placement for `--kv-resident auto`: every cell in VRAM, less what the check after it counts past that.
-SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
+SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t total_vram,
                                         bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes);
 /// One conversation's device caches and fixed region at `context` positions.
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false);
