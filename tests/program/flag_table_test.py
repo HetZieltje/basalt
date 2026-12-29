@@ -49,6 +49,14 @@ CASES = [
     ("-", ["--ram-reserve-mib", "9999999999999"], 2, "--ram-reserve-mib needs a nonnegative integer within range"),
     ("-", [], None, "reserve_from_total=false"),                                      # off: the available-based path, as upstream
     ("-", ["--reserve-from-total"], None, "reserve_from_total=true"),
+    ("qwen4exp", [], None, "vision_cache_given=false"),
+    ("qwen4exp", ["--vision-cache", "auto"], None, "vision_cache_given=true"),   # explicit auto logs too
+    ("qwen4exp", ["--vision-cache", "disk"], None, "vision_cache_given=true"),
+    ("qwen4exp", ["--vision-cache", "dynamic"], None, "vision_cache_given=true"),
+    ("qwen4exp", ["--vision-cache", "bogus"], 2, "--vision-cache: auto, ram, disk or dynamic, got 'bogus'"),
+    ("museglimmer", ["--vision-cache", "disk"], 2, "--vision-cache: auto, ram or dynamic, got 'disk'"),
+    ("museglimmer", ["--vision-cache", "ram"], None, "vision_cache_given=true"),
+    ("gemma4", ["--vision-cache", "ram"], 2, "unknown argument: --vision-cache"),
     ("-", ["--grammar", "on"], None, "grammar=true"),                                 # one of the flag's words
     ("-", ["--grammar", "maybe"], 2, "--grammar: on or off"),
     ("-", [], None, "conversation_cache_page_lock=true"),

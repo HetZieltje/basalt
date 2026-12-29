@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 5a424c0a91ef8c12d05365c4881249de4eacfa7379a8b0fa79c9436981abfbea
+// table sha256 93873478cd3520ad9ffad025a698b92e2c5d55ead7fd2c7cd5dac00f29f35fa2
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -9,6 +9,7 @@
 //   min_models  the models on which a value under `min` is raised to it
 //   choices     the values a Choice takes, `|` between them; error: the text of another value, under `area`
 // BASALT_FLAG_SHORT(short, id): a second spelling.  BASALT_FLAG_COMMAND(id, name): read before any model opens.
+// BASALT_FLAG_CHOICES_EXCEPT(id, models, values, error): a Choice's values `models` do not take; error '' is the row's.
 BASALT_FLAG(adapt_decay, "--adapt-decay", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_every, "--adapt-every", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_swaps, "--adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
@@ -153,6 +154,8 @@ BASALT_FLAG(trace_ring, "--trace-ring", Custom, true, true, 0x0, 0x0, 0, "", "",
 BASALT_FLAG(turn_token, "--turn-token", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG_COMMAND(version, "--version")
 BASALT_FLAG(vision, "--vision", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(vision_cache, "--vision-cache", Choice, false, false, 0x401, 0x0, 0, "auto|ram|disk|dynamic", "--vision-cache: auto, ram, disk or dynamic, got '{value}'", "basalt")
+BASALT_FLAG_CHOICES_EXCEPT(vision_cache, 0x400, "disk", "--vision-cache: auto, ram or dynamic, got '{value}'")
 BASALT_FLAG(vision_external, "--vision-external", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(vram_elastic, "--vram-elastic", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(vram_reserve_mib, "--vram-reserve-mib", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
