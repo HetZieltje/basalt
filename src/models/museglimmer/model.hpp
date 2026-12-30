@@ -170,18 +170,18 @@ struct SingleCardPlacement {
 /// Pure single-card embedding placement decision from precomputed byte budgets (no CUDA calls; CPU-testable).
 /// `host_pinnable`: known page-locked host RAM budget in bytes, or nullopt when unknown.
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
-                                                 uint64_t reserve, uint64_t conv, uint64_t free_vram,
+                                                 uint64_t reserve, uint64_t conv, uint64_t total_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable);
 
 /// The other weights are in place. Would moving just token_embd to host recover a conversation that no longer fits?
-bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale);
+bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t total_vram, bool has_scale);
 
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
-                                               uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
+                                               uint64_t total_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
                                                uint64_t adapter_bytes = 0);
 
 /// plan_single_card_placement for `--kv-resident auto`: every cell in VRAM, less what the check after it counts past that.
-SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
+SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t total_vram,
                                         bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes);
 /// One conversation's device caches and fixed region at `context` positions.
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false);
@@ -332,6 +332,7 @@ private:
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
+    std::vector<uint64_t> dev_sizes_;         ///< dev_[i]'s bytes, parallel to dev_
     std::vector<void*> host_bufs_;           ///< mapped host allocations, freed with the model
     uint64_t host_embedding_bytes_ = 0;
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
@@ -344,6 +345,8 @@ private:
     float* ones_ = nullptr;
     uint64_t weight_bytes_ = 0;
     std::vector<uint64_t> layer_bytes_;
+    uint64_t device_bytes_ = 0;          ///< every device_buf() allocation, freed with the model
+    uint64_t vision_device_bytes_ = 0;   ///< what staging the image encoder left on the card
     KvType kv_ = KvType::F16;
     bool kv_host_vmm_ = false;
     std::vector<uint8_t> host_vmm_layer_;                      // per layer: 1 if global layer is backed in host NUMA VMM
