@@ -3,6 +3,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -28,13 +29,15 @@ int main(int argc, char** argv) {
         const std::string n = w.d->arch;
         check(default_vram_reserve_mib(*w.d, 1) == w.mib, n + ": unset, one card: " + std::to_string(w.mib));
         check(default_vram_reserve_mib(*w.d, 2) == w.split, n + ": unset, split: " + std::to_string(w.split));
-        check(resolve_vram_reserve(false, 0, w.mib, 0).mib == w.mib && resolve_vram_reserve(false, 0, w.mib, 0).how == How::Default,
-              n + ": unset resolves to the default");
+        const int want_mib = std::max(w.mib, basalt::program::kVramReserveFloorMib);
+        const How want_how = w.mib >= basalt::program::kVramReserveFloorMib ? How::Default : How::Raised;
+        check(resolve_vram_reserve(false, 0, w.mib, 0).mib == want_mib && resolve_vram_reserve(false, 0, w.mib, 0).how == want_how,
+              n + ": unset resolves to the default (or the 256 MiB floor)");
         check(resolve_vram_reserve(true, 333, w.mib, 0).mib == 333, n + ": a value given is kept");
     }
-    // the floors on top of the defaults
+    // the floors on top of the defaults, and the 256 MiB arg floor
     check(resolve_vram_reserve(false, 0, kQwen4expReserve.mib, kFloor).mib == 700, "qwen4exp: the default clears the platform floor");
-    check(resolve_vram_reserve(true, 64, kQwen4expReserve.mib, kFloor).mib == kFloor, "qwen4exp: a value under the floor is raised");
+    check(resolve_vram_reserve(true, 64, kQwen4expReserve.mib, kFloor).mib == 256, "qwen4exp: a value under the floor is raised to 256");
     check(resolve_vram_reserve(false, 0, kGlm5nextReserve.mib, 512 + 900).mib == 512 + 900, "glm5next: unset takes its floor, 512 + the pass");
     check(resolve_vram_reserve(true, 0, kGlm5nextReserve.mib, 512 + 900).how == How::Raised, "glm5next: a given 0 is raised to its floor");
     check(kQwen4expSmallCardReserveMib == 300 && kQwen4expSmallCardReserveMib < kQwen4expReserve.mib, "qwen4exp: small-card reserve 300");

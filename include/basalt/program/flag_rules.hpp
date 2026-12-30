@@ -19,20 +19,30 @@ inline int resolve_batch_slots(int max_running, bool serve, bool pooled) {
 struct VramReserve {
     int mib = 0;
     enum class How { Default, Given, Raised } how = How::Default;
+    bool given = false;   ///< the value came from --vram-reserve-mib (Raised and Given)
     int asked = 0;   ///< the value given (Given and Raised)
-    int floor = 0;   ///< the model's floor (Raised)
+    int floor = 0;   ///< the floor the value was held to (Raised)
+    bool arg_floor = false;   ///< the floor was the 256 MiB minimum, not the model's own (Raised)
 };
 
-/// One rule for every model. A value given is honoured as it is (0 included); unset takes the model's own default spare.
-/// A model declares the floor it needs (0: none): a value below it, given or default, is raised to it.
+/// The least `--vram-reserve-mib` resolves to on any driver: below it the driver has no room for what loads after
+/// the plan (graphs, scratch, lazily loaded kernels), and on a driver that pages device memory (WDDM, WSL2) the
+/// card's free memory would sit inside the range where it starts paging.
+inline constexpr int kVramReserveFloorMib = 256;
+
+/// One rule for every model. A value given is honoured as it is, unless a floor raises it; unset takes the model's own
+/// default spare. A model declares the floor it needs (0: none): a value below it, given or default, is raised to it,
+/// and never below kVramReserveFloorMib.
 inline VramReserve resolve_vram_reserve(bool given, int asked_mib, int default_mib, int floor_mib) {
     VramReserve r;
     r.mib = std::max(given ? asked_mib : default_mib, 0);
     r.how = given ? VramReserve::How::Given : VramReserve::How::Default;
+    r.given = given;
     r.asked = asked_mib;
-    r.floor = floor_mib;
-    if (r.mib < floor_mib) {
-        r.mib = floor_mib;
+    r.floor = std::max(floor_mib, kVramReserveFloorMib);
+    r.arg_floor = floor_mib < kVramReserveFloorMib;
+    if (r.mib < r.floor) {
+        r.mib = r.floor;
         r.how = VramReserve::How::Raised;
     }
     return r;
@@ -45,8 +55,10 @@ inline std::string vram_reserve_line(const VramReserve& r) {
     case VramReserve::How::Default: return s + " (the model's default)";
     case VramReserve::How::Given: return s + " (--vram-reserve-mib)";
     case VramReserve::How::Raised:
-        return s + " (--vram-reserve-mib " + std::to_string(r.asked) + " is below the " + std::to_string(r.floor) +
-               " MiB this model needs, raised to it)";
+        return s + (r.given ? " (--vram-reserve-mib " + std::to_string(r.asked) + " is below the " + std::to_string(r.floor) + " MiB" +
+                                  (r.arg_floor ? " minimum, raised to it)" : " this model needs, raised to it)")
+                              : " (the model's default, raised to the " + std::to_string(r.floor) + " MiB" +
+                                  (r.arg_floor ? " minimum)" : " this model needs)"));
     }
     return s;
 }
