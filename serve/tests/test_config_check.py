@@ -87,6 +87,24 @@ class ConfigCheck(unittest.TestCase):
         self.assertEqual(self.check({"version": 2, "engine": {"ram-reserve-mib": 0, "conversation-cache-slots": 4},
                                      "models": [{"model": "m"}]}), [])
 
+    def test_an_engine_choice_outside_the_tables_choices_is_named_with_its_flag(self):
+        errors = self.check({"version": 2, "engine": {"conversation-cache-page-lock": "bogus"},
+                             "models": [{"model": "m"}]})
+        self.assertEqual([(e["path"], e["message"]) for e in errors],
+                         [("engine", "--conversation-cache-page-lock: on or off")])
+        # a legal value passes the file check; whether the request may use it is the start's own check
+        self.assertEqual(self.check({"version": 2, "engine": {"conversation-cache-page-lock": "on"},
+                                     "models": [{"model": "m"}]}), [])
+        errors = self.check({"version": 2, "models": [{"model": "m", "conversation-cache-page-lock": "bogus"}]})
+        self.assertEqual([(e["path"], e["message"]) for e in errors],
+                         [("models[0]", "--conversation-cache-page-lock: on or off")])
+        # the --flag=value form is checked the same way for a choice flag the table marks eq;
+        # a choice flag the table does not mark eq leaves its eq-form word to the engine
+        config.check_engine_values(["--conversation-cache-page-lock=bogus"], "engine")
+        with self.assertRaises(ValueError) as caught:
+            config.check_engine_values(["--conversation-cache-page-lock", "bogus"], "engine")
+        self.assertEqual(str(caught.exception), "engine: --conversation-cache-page-lock: on or off")
+
     def pack(self, arch):
         path = self.here / f"{arch}.basalt"
         writer = ModelWriter(str(path))
