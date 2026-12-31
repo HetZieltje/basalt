@@ -1,6 +1,7 @@
 // src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
@@ -59,7 +60,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (ds_) ds_->rewind(r.pos);   // even an interrupted read supersedes the last offer
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
-    if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
+    if (r.beside) {   // after the session's own work
+        if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+            return {model::Status::Error, core::cuda_error_message("museglimmer", "the session stream failed", e)};
+    }
     // the next chunk may start on the first card while this one runs on the second: always where this one leaves no taps,
     // else where the second card has room to hold them
     const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), false);
@@ -67,10 +71,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     bool staged = false;
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);   // the read's stop
     int windows = 0;
-    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    const int grid = prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every);
     if (r.n_images > 0) {
-        m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
-        m_.pair_encoder().release();
+        end_drafter_swap();   // the prompt path's buffers back (and the drafter, if swapped), should a request read rows without images_done
     }
     std::vector<PromptPath::PictureRows> pics;    // the piece's
     for (int t0 = 0; t0 < r.n_tokens;) {
@@ -102,7 +105,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
-            if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+            if (const cudaError_t e = cudaStreamSynchronize(ps); e != cudaSuccess)
+                return {model::Status::Error, core::cuda_error_message("museglimmer", "the prompt failed", e)};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
@@ -113,7 +117,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             body(n, 0, logits_);
             draft_commit(x_->draft.dacc, n, at, stream_);
             x_ = sh_.get();
-            if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+            if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+            if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+                return {model::Status::Error, core::cuda_error_message("museglimmer", "the prompt failed", e)};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         } else {
             if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "museglimmer: " + err};
@@ -123,12 +129,15 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         t0 += n;
         if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
-            cudaStreamSynchronize(stream_);
+            if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+                return {model::Status::Error,
+                        core::cuda_error_message("museglimmer", "the prompt failed before reporting progress", e)};
             r.progress(t0);
         }
         if (stop) break;
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+        return {model::Status::Error, core::cuda_error_message("museglimmer", "the prompt failed at the final sync", e)};
     if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
     stale_ = false;
     return {};
@@ -136,34 +145,128 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 
 // ---- [vision] pictures (vision/encoder.hpp): each <|patch|> run's rows are the projector's, read in place of the tokens'
 // embeddings after their norm, at plain sequential positions and under the causal mask, as a prompt's chunks are.
+void Session::end_drafter_swap() {
+    const bool was_swapped = draft_swapped_;
+    if (!draft_swapped_) {
+        m_.encoder().release();
+        m_.pair_encoder().release();
+        return;
+    }
+    draft_swapped_ = false;
+    m_.encoder().release();   // the region back first: the reload takes the card as the prompt path leaves it
+    m_.pair_encoder().release();
+    const bool reloaded = m_.reload_drafter();
+    // LOCAL FEATURE (LOCAL-FEATURES.md §2): the swap-back — the drafter's weights come back (the prompt
+    // path's buffers have their own restore line from the lender).
+    if (was_swapped && reloaded && m_.encoder().movement_logs())
+        basalt::log::info("basalt museglimmer", "vision restore: the drafter's %.2f GiB is back",
+                          (double) m_.drafter_swap_bytes() / (double) kGiB);
+    // The prompt path re-laid itself without the drafter's scratch while the weights were out (unpark reads
+    // has_drafter() live): lay it again now that the weights are back, or wb_/dacc_/dact_ stay null.
+    if (sh_) {
+        sh_->prompt.park();
+        std::string e;
+        if (!sh_->prompt.unpark(e))
+            basalt::log::error("basalt museglimmer", "the prompt path's buffers after the drafter swap: %s", e.c_str());
+    }
+    if (ds_) draft_reset(ds_->end);   // the rings' state is the last committed row either way; no tree survives the swap
+}
+
 model::Result Session::lend_encoder() {
+    // LOCAL FEATURE (LOCAL-FEATURES.md §2, vision room — supply side): the lend list (prompt-path buffers,
+    // then the drafter's weights as a no-flag candidate, BASALT_NO_DRAFTER_SWAP=1 vetoes).
     vision::ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without --vision"};
     // ENC runs between calls. Drain prompt and decode streams before reusing their shared staging planes.
-    if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "museglimmer: the session streams failed"};
+    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess)
+        return {model::Status::Error, core::cuda_error_message("museglimmer", "the session streams failed", e)};
+    // The region a request's pictures take is lent from what may move: the prompt path's buffers (a cudaMalloc brings
+    // them back) and, single card, alone and with no drafts in flight, the drafter's weights (end_drafter_swap reloads
+    // them; the rings and scratch stay). Each lend call frees the smallest set covering its want + the card's spare -
+    // the cheap park first, the drafter reload only when the park cannot cover the shortfall alone, and not at
+    // all when the weights alone can - and a call nothing can cover is refused before anything moves.
+    const bool can_swap = !m_.cut().split() && m_.has_drafter() && alone() && ds_ && ds_->pending == 0 && !ds_->tree_ready &&
+                          !draft_swapped_;
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
     const bool drop_graphs = m_.kv_host_vmm() && m_.kv_alias_prompt() && alone();
-    enc.set_lender({[this, sh, spare, drop_graphs](uint64_t want, std::string& e) {
-                        if (drop_graphs) clear_graphs();
-                        sh->prompt.park();
+    enc.set_lender({[this, sh, spare, drop_graphs, can_swap](uint64_t want, std::string& e) {
                         size_t free_b = 0, total_b = 0;
                         core::gpu_mem_info(&free_b, &total_b);
-                        if (free_b >= want + spare) return true;
+                        const uint64_t need = want + spare;
+                        if (free_b >= need) return true;
+                        const uint64_t shortfall = need - free_b;
+                        const uint64_t park_b = sh->prompt.allocated_bytes();
+                        const uint64_t drafter_b = can_swap ? m_.drafter_swap_bytes() : 0;
+                        const auto mib = [](uint64_t b) { return (unsigned long long) (b >> 20); };
+                        if (shortfall > park_b + drafter_b) {
+                            e = "no device memory for the image encoder (" + std::to_string(mib(want)) + " MiB beside the card's " +
+                                std::to_string(mib(spare)) + " MiB spare; " + std::to_string(mib(free_b)) + " MiB free, and the prompt " +
+                                "path's " + std::to_string(mib(park_b)) + " MiB with the drafter's " + std::to_string(mib(drafter_b)) +
+                                " MiB cannot cover it)";
+                            return false;
+                        }
+                        const bool do_park = park_b > 0 && (shortfall <= park_b || drafter_b == 0 || shortfall > drafter_b);
+                        const bool do_swap = drafter_b > 0 && shortfall > park_b;
+                        if (do_park) {
+                            if (drop_graphs) clear_graphs();
+                            sh->prompt.park();
+                        }
+                        bool swapped_now = false;   // this lend call's swap outcome, for the borrow logs
+                        if (do_swap) {
+                            drop_draft_graphs();   // they read the drafter's weights: gone before the buffers are
+                            draft_swapped_ = swapped_now = m_.unload_drafter();
+                        }
+                        core::gpu_mem_info(&free_b, &total_b);
+                        if (free_b >= need) {
+                            // LOCAL FEATURE (LOCAL-FEATURES.md §2): the borrow is logged like mistral5's
+                            // "vision borrow:" line — what left the card and where it goes back from.
+                            std::string what;
+                            if (do_park) what += "prompt buffers " + std::to_string(park_b >> 20) + " MiB";
+                            if (swapped_now) {   // the swap's outcome: unload_drafter can refuse after do_swap
+                                if (!what.empty()) what += ", ";
+                                what += "drafter";
+                            }
+                            if (!what.empty() && m_.encoder().movement_logs())
+                                basalt::log::info("basalt museglimmer", "vision borrow: %s for the image encoder",
+                                                  what.c_str());
+                            // LOCAL FEATURE (LOCAL-FEATURES.md §2): the borrow's movement — each part's
+                            // origin and where it went, and how it comes back.
+                            if (m_.encoder().movement_logs()) {
+                                std::string moved;
+                                if (do_park)
+                                    moved += "prompt buffers " + std::to_string(park_b >> 20) + " MiB off the card (re-allocated on restore)";
+                                if (swapped_now) {
+                                    if (!moved.empty()) moved += ", ";
+                                    moved += "drafter " + std::to_string(drafter_b >> 20) + " MiB off the card (reloaded on restore)";
+                                }
+                                if (!moved.empty())
+                                    basalt::log::info("basalt museglimmer", "vision room moved: %s", moved.c_str());
+                            }
+                            return true;
+                        }
                         std::string ue;
-                        if (!sh->prompt.unpark(ue)) basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
-                        e = "no device memory for the image encoder (" + std::to_string((unsigned long long) (want >> 20)) +
-                            " MiB beside the card's " + std::to_string((unsigned long long) (spare >> 20)) + " MiB spare; " +
-                            std::to_string((unsigned long long) (free_b >> 20)) + " MiB free with the prompt path's buffers lent)";
+                        if (!sh->prompt.unpark(ue))   // no prompt may run without them: the card is out of memory it just had
+                            basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
+                        // Re-entrant by design: end_drafter_swap() releases this encoder mid-attach, and
+                        // release() is idempotent (the lent guard fires give_back once), so the restore
+                        // above and the release below cannot double-lay the prompt buffers.
+                        if (swapped_now) end_drafter_swap();   // the lend failed after the swap: reload now, or speculation stays off
+                        e = "no device memory for the image encoder (" + std::to_string(mib(want)) + " MiB beside the card's " +
+                            std::to_string(mib(spare)) + " MiB spare; " + std::to_string(mib(free_b)) +
+                            " MiB free with the lendable buffers out)";
                         return false;
                     },
-                    [sh] {
+                    [this, sh] {
                         std::string e;
                         if (!sh->prompt.unpark(e)) {   // no prompt may run without them: the card is out of memory it just had
                             basalt::log::error("basalt museglimmer",
                                                "the prompt path's buffers lent to the image encoder cannot come back: %s", e.c_str());
                             std::abort();
                         }
+                        // LOCAL FEATURE (LOCAL-FEATURES.md §2): the restore is logged like the borrow was.
+                        if (m_.encoder().movement_logs())
+                            basalt::log::info("basalt museglimmer", "vision restore: the prompt path's buffers are back");
                     }}, sh->prompt.vision_scratch());
     return {};
 }
@@ -172,7 +275,10 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     if (model::Result r = lend_encoder(); !r.ok()) return r;
     std::string err;
     grid = {};
-    if (!m_.encoder().encode(data, bytes, rows, n_rows, grid.w, grid.h, err)) return {model::Status::Error, "museglimmer: " + err};
+    if (!m_.encoder().encode(data, bytes, rows, n_rows, grid.w, grid.h, err)) {
+        end_drafter_swap();   // the region may still be lent: reload before the request aborts without images_done
+        return {model::Status::Error, "museglimmer: " + err};
+    }
     return {};
 }
 
@@ -405,8 +511,10 @@ model::Result Session::encode_images(const std::vector<std::vector<uint8_t>>& fi
             image.grid.h = h;
             return done(begin + i, std::move(image));
         };
-        if (!enc.encode_images(std::span(files).subspan(begin, end - begin), put, err))
+        if (!enc.encode_images(std::span(files).subspan(begin, end - begin), put, err)) {
+            end_drafter_swap();   // the region may still be lent: reload before the request aborts without images_done
             return {model::Status::Error, "museglimmer: " + err};
+        }
         return {};
     };
     const int cards = m_.cut().cards();
@@ -432,9 +540,11 @@ model::Result Session::encode_images(const std::vector<std::vector<uint8_t>>& fi
         model::ImageEncoding first, second;
         const model::Result paired = encode_large_image_pair(files[i], files[i + 1], patches[i], patches[i + 1], first, second);
         if (paired.status == model::Status::NotImplemented) return batch(i, files.size());
-        if (!paired.ok()) return paired;
-        if (!done(i, std::move(first)) || !done(i + 1, std::move(second)))
+        if (!paired.ok()) { end_drafter_swap(); return paired; }   // no images_done will come for this pair
+        if (!done(i, std::move(first)) || !done(i + 1, std::move(second))) {
+            end_drafter_swap();
             return {model::Status::Error, "museglimmer: a picture's rows could not be written"};
+        }
         begin = i + 2;
     }
     return batch(begin, files.size());
@@ -464,10 +574,16 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     vo.max_held_pixels = 1ll << 30;   // twice what 600 frames of the plan's largest size hold
     basalt::vision::Video v;
     std::string err;
-    if (!basalt::vision::read_video(path, vo, v, err)) return {model::Status::Error, "museglimmer: " + err};
+    if (!basalt::vision::read_video(path, vo, v, err)) {
+        end_drafter_swap();
+        return {model::Status::Error, "museglimmer: " + err};
+    }
     const int n = (int) v.indices.size();
     int per = 0;
-    if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, group, per, err)) return {model::Status::Error, "museglimmer: " + err};
+    if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, group, per, err)) {
+        end_drafter_swap();
+        return {model::Status::Error, "museglimmer: " + err};
+    }
     groups = (n + 1) / 2;
     grid = {v.canvas.w / cell, v.canvas.h / cell};
     times.clear();
@@ -475,10 +591,7 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     return {};
 }
 
-void Session::images_done() {
-    m_.encoder().release();
-    m_.pair_encoder().release();
-}
+void Session::images_done() { end_drafter_swap(); }
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
@@ -487,15 +600,14 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (n_rows < 1) return {model::Status::Error, "museglimmer: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
-    m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
-    m_.pair_encoder().release();
+    end_drafter_swap();   // the prompt path's buffers back (and the drafter, if swapped), should a request read rows without images_done
     mirrored_ = std::min<int64_t>(mirrored_, pos);
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in
     if (ds_) ds_->rewind(pos);   // discard the previous offer but keep live rows before the picture
     std::string err;
     const int E = g_.n_embd;
-    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    const int grid = prompt_grid(m_.flags().prompt_cache_every, g_.chunk);
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);

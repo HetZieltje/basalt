@@ -91,8 +91,19 @@ enum class Status { Ok, NotImplemented, Error, Refused };
 struct Result {
     Status status = Status::Ok;
     std::string message;
+    bool host_pressure = false;
     bool ok() const { return status == Status::Ok; }
 };
+
+/// Formats a decode pick failure without dropping draw()'s error or CUDA's copy/sync error detail.
+inline std::string pick_failure_message(const char* model, const char* context,
+                                        const std::string& draw_err, const char* detail = nullptr) {
+    std::string out = std::string(model) + ": the pick failed";
+    if (context && *context) out += std::string(" (") + context + ")";
+    if (!draw_err.empty()) out += ": " + draw_err;
+    else if (detail && *detail) out += std::string(": ") + detail;
+    return out;
+}
 
 struct LoadRequest {
     std::vector<std::string> paths;   ///< pack or GGUF shards
@@ -103,6 +114,9 @@ struct LoadRequest {
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
+    std::string vision_cache;         ///< --vision-cache: where the encoder's weights live between pictures
+    bool vision_cache_given = false;  ///< --vision-cache was passed (movement logging follows the flag)
+    bool drafter_swap = true;         ///< the vision path may swap the drafter out for the image encoder (BASALT_NO_DRAFTER_SWAP=1 vetoes it)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     std::string expert_profile_save;  ///< nonempty: learn from the serving session's decode lookups
     double expert_profile_save_min = 0;
@@ -270,6 +284,9 @@ public:
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }
+    /// A read shorter than this goes whole while no slot beside it has run a window (prompt_burst_whole): short prompts that arrive
+    /// together are read one after another and their replies start together. 0: the rules above alone decide.
+    virtual int64_t prefill_burst_rows() const { return 0; }
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
@@ -319,6 +336,9 @@ public:
     /// A model whose batch rounds of `slots` running slots always draft and give every slot its whole draft window within
     /// round_rows(): no round without drafts, no per-slot or per-round draft share below what round_rows() holds.
     virtual bool full_draft_windows(int slots) const;
+    /// Per-slot cap for packed drafts, including history proposals.
+    /// Zero keeps the normal planner.
+    virtual int packed_draft_rows(int) const { return 0; }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const;
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
@@ -391,6 +411,9 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// Rows a greedy, unconstrained lookup may span beyond max_lookup_window(); sampled, constrained
+    /// and script-filtered requests keep max_lookup_window().
+    virtual int max_greedy_lookup_window() const { return max_lookup_window(); }
     /// Let only a series that fills the proposed window take priority over the ordinary lookup policy.
     virtual bool full_series_only() const { return false; }
     /// The count of consecutive solo windows resets on a shared round. Other totals span the request.
@@ -491,12 +514,15 @@ public:
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
     /// images too; its VRAM use is resized to that now. The slots it holds now.
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots);
-    /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
+    /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its maximum size, which
     /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's
-    /// bytes, the same list whatever the position) with the stream the session works on: the shared engine copies them
+    /// bytes, possibly shorter at earlier positions) with the stream the session works on: the shared engine copies them
     /// (basalt/core/checkpoint_transfer.hpp).  `save`: a checkpoint is about to be taken at `pos`; the session brings its
     /// state to `pos` first, or refuses.
     virtual size_t running_bytes() const { return 0; }
+    /// Exact bytes at every position, measurable before the destination has KV backing. Zero requests a per-position
+    /// running_state probe. Actual restores still require the destination regions to be backed.
+    virtual size_t fixed_running_bytes() const { return 0; }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s);
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.
